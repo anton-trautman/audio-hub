@@ -15,6 +15,13 @@ final class HubModel: ObservableObject {
     @Published private(set) var error: String?
     @Published private(set) var running: [OutputDevice] = []
     @Published private(set) var calibrating = false
+    @Published private(set) var apps: [AudioApp] = []
+    /// Bundle identifier of the app to capture; empty captures the whole system.
+    @Published private(set) var source: String
+
+    private var sourceName: String
+    private var appliedDevices: [OutputDevice] = []
+    private var appliedProcesses: [AudioObjectID]?
 
     private enum CalibrationStage {
         case idle
@@ -37,6 +44,9 @@ final class HubModel: ObservableObject {
         delays = defaults.dictionary(forKey: "delays") as? [String: Double] ?? [:]
         volumes = defaults.dictionary(forKey: "volumes") as? [String: Double] ?? [:]
         eqs = defaults.dictionary(forKey: "eqs") as? [String: [Double]] ?? [:]
+        source = defaults.string(forKey: "source") ?? ""
+        sourceName = defaults.string(forKey: "sourceName") ?? ""
+        apps = audioApps()
 
         var devicesAddress = address(kAudioHardwarePropertyDevices)
         AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &devicesAddress, .main) {
@@ -51,6 +61,22 @@ final class HubModel: ObservableObject {
 
     func volume(_ uid: String) -> Double { volumes[uid] ?? 1 }
     func eq(_ uid: String) -> [Double] { eqs[uid] ?? EQ.flat }
+
+    /// The picker's apps; a chosen app that is not playing stays listed so the choice is visible.
+    var sourceChoices: [AudioApp] {
+        guard !source.isEmpty, !apps.contains(where: { $0.id == source }) else { return apps }
+        return apps + [AudioApp(id: source, name: "\(sourceName) (not playing)", processes: [])]
+    }
+
+    var waitingForSource: Bool { appliedProcesses?.isEmpty == true && !appliedDevices.isEmpty }
+
+    func setSource(_ bundleID: String) {
+        source = bundleID
+        sourceName = apps.first { $0.id == bundleID }?.name ?? sourceName
+        defaults.set(source, forKey: "source")
+        defaults.set(sourceName, forKey: "sourceName")
+        apply()
+    }
 
     func setSelected(_ uid: String, _ isOn: Bool) {
         if isOn { selected.insert(uid) } else { selected.remove(uid) }
@@ -121,21 +147,27 @@ final class HubModel: ObservableObject {
     private func apply() {
         // A wired device makes a steadier clock master than a Bluetooth one, so it goes first.
         let active = devices.filter { selected.contains($0.uid) }.sorted { !$0.isBluetooth && $1.isBluetooth }
-        guard active != running else { return }
+        // An app's helper processes come and go; the tap is rebuilt whenever the set changes.
+        let processes = source.isEmpty ? nil : apps.first { $0.id == source }?.processes ?? []
+        guard active != appliedDevices || processes != appliedProcesses else { return }
         let interrupted = calibrating
         if interrupted { endCalibration(error: nil) }
         // Set before starting: creating the aggregate fires the device listener again.
-        running = active
+        appliedDevices = active
+        appliedProcesses = processes
+        // A tap on no processes captures nothing, so the engine waits until the app opens audio.
+        let playable = processes?.isEmpty == true ? [] : active
+        running = playable
         mirroredVolume = nil
         engine.stop()
         error = interrupted ? "Outputs changed during calibration" : nil
-        guard !active.isEmpty else { return log("stopped") }
+        guard !playable.isEmpty else { return log("stopped") }
         do {
             let settings = active.map {
                 DeviceSettings(delayMs: Int(delays[$0.uid] ?? 0), gain: gain($0.uid), eqDB: eq($0.uid))
             }
-            try engine.start(devices: active, settings: settings)
-            log("started: \(active.map(\.name))")
+            try engine.start(devices: active, settings: settings, sourceProcesses: processes)
+            log("started: \(active.map(\.name)) source: \(source.isEmpty ? "system" : source) \(processes ?? [])")
         } catch {
             self.error = error.localizedDescription
             log("start failed: \(error.localizedDescription)")
@@ -149,6 +181,12 @@ final class HubModel: ObservableObject {
         if ticks % 10 == 0 {
             if !running.isEmpty { log("peak \(loggedPeak)") }
             loggedPeak = 0
+            let current = audioApps()
+            if current != apps {
+                apps = current
+                log("apps: \(current.map { "\($0.id) \($0.processes)" })")
+                apply()
+            }
         }
         followSystemVolume()
         advanceCalibration()
@@ -297,6 +335,23 @@ struct ContentView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
+            Picker(selection: Binding(get: { model.source }, set: { model.setSource($0) })) {
+                Text("Whole system").tag("")
+                Divider()
+                ForEach(model.sourceChoices) { app in Text(app.name).tag(app.id) }
+            } label: {
+                Text("Source").fontWeight(.semibold)
+            }
+            Text(
+                model.source.isEmpty
+                    ? "Everything the Mac plays goes to the ticked outputs, notification sounds included."
+                    : model.waitingForSource
+                        ? "Waiting for the app to open audio. Other sound plays as usual."
+                        : "Only this app goes to the ticked outputs. Other sound plays as usual."
+            )
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            Divider()
             HStack {
                 Text("Master").fontWeight(.semibold)
                 Slider(value: Binding(get: { Double(model.master) }, set: { model.setMaster(Float32($0)) }), in: 0...1)

@@ -7,6 +7,8 @@ device, so they sound in sync instead of echoing each other.
 It works with any app (Spotify, Apple Music, VLC, a browser): Audio Hub captures
 the system audio itself, so nothing has to be configured per player.
 
+- Pick the source: the whole system, or one app — so music goes to every
+  speaker while notification sounds stay where they were.
 - Tick the outputs you want, drag a slider to delay a device.
 - Or press **Calibrate with microphone** and let it measure the delays for you.
 - A small mixer: one master volume that follows the Mac's volume keys, plus a
@@ -94,6 +96,18 @@ app is signed ad hoc, macOS may ask again after you rebuild it.
 Untick all outputs or quit the app to hand audio back to macOS. Your selection
 and delays are remembered per device.
 
+### Choosing the source
+
+**Source** at the top of the window decides what is sent to the ticked outputs:
+
+- **Whole system** — everything the Mac plays, notification sounds included.
+- **An app** — only that app. Everything else keeps playing on the normal
+  output, untouched.
+
+The list shows apps that currently have audio open, so start playback first if
+yours is missing. The choice is remembered: if the app is not running, Audio
+Hub waits and picks it up when it starts playing.
+
 ### Setting delays by hand
 
 Bluetooth speakers lag behind wired and built-in ones, typically by 100–300 ms.
@@ -144,7 +158,10 @@ next time the master moves.
 
 ## Limitations
 
-- All system audio goes to all ticked outputs; there is no per-app routing.
+- One source at a time, and it goes to all ticked outputs; apps cannot be sent
+  to different speakers.
+- With an app as the source, playback drops out for a moment whenever that app
+  starts or ends a helper process that plays audio.
 - Delay is capped at 1000 ms.
 - The latency a Bluetooth speaker reports to macOS can be far off (ours claimed
   about 95 ms relative to the built-in speakers and measured about 200 ms), so
@@ -153,8 +170,8 @@ next time the master moves.
 
 ## How it works
 
-- A Core Audio **process tap** captures all system audio and mutes its normal
-  playback.
+- A Core Audio **process tap** captures all system audio, or only the chosen
+  app's processes (helpers included), and mutes its normal playback.
 - A private **aggregate device** combines the tap with the ticked outputs and
   keeps their clocks together (drift compensation).
 - One IO callback writes the captured audio into a ring buffer; each output

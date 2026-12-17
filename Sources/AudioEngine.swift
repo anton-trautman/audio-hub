@@ -1,3 +1,4 @@
+import AppKit
 import AudioToolbox
 import CoreAudio
 import Foundation
@@ -86,6 +87,35 @@ func outputDevices() -> [OutputDevice] {
     }
 }
 
+struct AudioApp: Identifiable, Equatable {
+    /// Bundle identifier.
+    let id: String
+    let name: String
+    let processes: [AudioObjectID]
+}
+
+// Private libSystem call. Browsers play from helper processes; this names the app that owns one.
+@_silgen_name("responsibility_get_pid_responsible_for_pid")
+private func responsiblePID(_ pid: pid_t) -> pid_t
+
+/// Apps that have an audio connection open, each with every process that plays on its behalf.
+func audioApps() -> [AudioApp] {
+    var grouped: [String: (name: String, processes: [AudioObjectID])] = [:]
+    for process in readIDs(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyProcessObjectList) {
+        let pid = readValue(process, kAudioProcessPropertyPID, default: pid_t(-1))
+        guard pid > 0 else { continue }
+        let owner = responsiblePID(pid)
+        guard let app = NSRunningApplication(processIdentifier: owner > 0 ? owner : pid),
+            app.activationPolicy == .regular, app.processIdentifier != getpid(),
+            let bundleID = app.bundleIdentifier
+        else { continue }
+        grouped[bundleID, default: (app.localizedName ?? bundleID, [])].processes.append(process)
+    }
+    return grouped
+        .map { AudioApp(id: $0.key, name: $0.value.name, processes: $0.value.processes.sorted()) }
+        .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+}
+
 func defaultOutputDevice() -> AudioObjectID {
     readValue(
         AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultOutputDevice,
@@ -165,7 +195,7 @@ enum EQ {
     }
 }
 
-/// Captures all system audio and replays it on several outputs, each with its own delay, gain and EQ.
+/// Captures system audio, or one app's, and replays it on several outputs, each with its own delay, gain and EQ.
 final class Engine {
     static let maxDelayMs = 1000
 
@@ -221,10 +251,11 @@ final class Engine {
         for band in 0..<(Self.maxBuffers * 2 * EQ.bandNames.count) { eqCoefficients[band * 5] = 1 }
     }
 
-    func start(devices: [OutputDevice], settings: [DeviceSettings]) throws {
+    /// `sourceProcesses` nil captures everything the Mac plays; otherwise only those processes.
+    func start(devices: [OutputDevice], settings: [DeviceSettings], sourceProcesses: [AudioObjectID]?) throws {
         stop()
         do {
-            try build(devices: devices, settings: settings)
+            try build(devices: devices, settings: settings, sourceProcesses: sourceProcesses)
         } catch {
             stop()
             throw error
@@ -294,26 +325,31 @@ final class Engine {
 
     func endCalibration() { calibration[0] = 0 }
 
-    private func build(devices: [OutputDevice], settings: [DeviceSettings]) throws {
+    private func build(devices: [OutputDevice], settings: [DeviceSettings], sourceProcesses: [AudioObjectID]?) throws {
         let system = AudioObjectID(kAudioObjectSystemObject)
-
-        // A muted global tap would also swallow what this process plays back, so it excludes itself.
         var pid = getpid()
-        var ownProcess = AudioObjectID(kAudioObjectUnknown)
-        var size = UInt32(MemoryLayout<AudioObjectID>.size)
-        var translate = address(kAudioHardwarePropertyTranslatePIDToProcessObject)
-        var status = AudioObjectGetPropertyData(
-            system, &translate, UInt32(MemoryLayout<pid_t>.size), &pid, &size, &ownProcess)
-        guard status == noErr, ownProcess != kAudioObjectUnknown else {
-            throw EngineError("Finding own audio process", status)
-        }
+        var status = noErr
 
-        let tapDescription = CATapDescription(stereoGlobalTapButExcludeProcesses: [ownProcess])
+        let tapDescription: CATapDescription
+        if let sourceProcesses {
+            tapDescription = CATapDescription(stereoMixdownOfProcesses: sourceProcesses)
+        } else {
+            // A muted global tap would also swallow what this process plays back, so it excludes itself.
+            var ownProcess = AudioObjectID(kAudioObjectUnknown)
+            var size = UInt32(MemoryLayout<AudioObjectID>.size)
+            var translate = address(kAudioHardwarePropertyTranslatePIDToProcessObject)
+            status = AudioObjectGetPropertyData(
+                system, &translate, UInt32(MemoryLayout<pid_t>.size), &pid, &size, &ownProcess)
+            guard status == noErr, ownProcess != kAudioObjectUnknown else {
+                throw EngineError("Finding own audio process", status)
+            }
+            tapDescription = CATapDescription(stereoGlobalTapButExcludeProcesses: [ownProcess])
+        }
         tapDescription.name = "Audio Hub"
         tapDescription.isPrivate = true
         tapDescription.muteBehavior = .mutedWhenTapped
         status = AudioHardwareCreateProcessTap(tapDescription, &tapID)
-        guard status == noErr else { throw EngineError("Creating system audio tap", status) }
+        guard status == noErr else { throw EngineError("Creating audio tap", status) }
 
         let description: [String: Any] = [
             kAudioAggregateDeviceNameKey: "Audio Hub",
