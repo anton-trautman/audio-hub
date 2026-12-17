@@ -6,8 +6,9 @@ final class HubModel: ObservableObject {
     @Published private(set) var devices: [OutputDevice] = []
     @Published private(set) var selected: Set<String>
     @Published private(set) var delays: [String: Double]
-    /// Fader positions, 0...1.
-    @Published private(set) var volumes: [String: Double]
+    /// Each output's level relative to the master; 1 plays at the master's own level.
+    @Published private(set) var ratios: [String: Double]
+    @Published private(set) var defaultUID = ""
     @Published private(set) var eqs: [String: [Double]]
     @Published private(set) var master: Float32 = 0
     @Published private(set) var muted = false
@@ -42,7 +43,7 @@ final class HubModel: ObservableObject {
     init() {
         selected = Set(defaults.stringArray(forKey: "selected") ?? [])
         delays = defaults.dictionary(forKey: "delays") as? [String: Double] ?? [:]
-        volumes = defaults.dictionary(forKey: "volumes") as? [String: Double] ?? [:]
+        ratios = defaults.dictionary(forKey: "volumes") as? [String: Double] ?? [:]
         eqs = defaults.dictionary(forKey: "eqs") as? [String: [Double]] ?? [:]
         source = defaults.string(forKey: "source") ?? ""
         sourceName = defaults.string(forKey: "sourceName") ?? ""
@@ -59,7 +60,8 @@ final class HubModel: ObservableObject {
         }
     }
 
-    func volume(_ uid: String) -> Double { volumes[uid] ?? 1 }
+    /// The level an output plays at, as its fader shows it.
+    func volume(_ uid: String) -> Double { min(Double(master) * ratio(uid), 1) }
     func eq(_ uid: String) -> [Double] { eqs[uid] ?? EQ.flat }
 
     /// The picker's apps; a chosen app that is not playing stays listed so the choice is visible.
@@ -92,9 +94,13 @@ final class HubModel: ObservableObject {
     }
 
     func setVolume(_ uid: String, _ position: Double) {
-        volumes[uid] = min(max(position, 0), 1)
-        defaults.set(volumes, forKey: "volumes")
-        if let index = runningIndex(uid) { engine.setGain(deviceIndex: index, gain: gain(uid)) }
+        let level = min(max(position, 0), 1)
+        // The default output's level is the master itself.
+        guard uid != defaultUID else { return setMaster(Float32(level)) }
+        // Floor and cap keep the ratio finite when the master sits at zero.
+        ratios[uid] = min(level / max(Double(master), 0.01), 100)
+        defaults.set(ratios, forKey: "volumes")
+        mirroredVolume = nil
     }
 
     func setEQ(_ uid: String, band: Int, dB: Double) {
@@ -130,8 +136,7 @@ final class HubModel: ObservableObject {
 
     private func runningIndex(_ uid: String) -> Int? { running.firstIndex { $0.uid == uid } }
 
-    // Squared so the fader feels even to the ear rather than bunching all the change at the bottom.
-    private func gain(_ uid: String) -> Float32 { Float32(pow(volume(uid), 2)) }
+    private func ratio(_ uid: String) -> Double { uid == defaultUID ? 1 : ratios[uid] ?? 1 }
 
     private func storeEQ(_ uid: String, _ bands: [Double]) {
         eqs[uid] = bands
@@ -164,7 +169,7 @@ final class HubModel: ObservableObject {
         guard !playable.isEmpty else { return log("stopped") }
         do {
             let settings = active.map {
-                DeviceSettings(delayMs: Int(delays[$0.uid] ?? 0), gain: gain($0.uid), eqDB: eq($0.uid))
+                DeviceSettings(delayMs: Int(delays[$0.uid] ?? 0), gain: 1, eqDB: eq($0.uid))
             }
             try engine.start(devices: active, settings: settings, sourceProcesses: processes)
             log("started: \(active.map(\.name)) source: \(source.isEmpty ? "system" : source) \(processes ?? [])")
@@ -199,12 +204,16 @@ final class HubModel: ObservableObject {
         if abs(volume - master) > 0.0005 { master = volume }
         if isMuted != muted { muted = isMuted }
 
-        // The Mac's volume keys move only the default output; the other playing outputs follow it.
+        let uid = devices.first { $0.objectID == defaultDevice }?.uid ?? ""
+        if uid != defaultUID { defaultUID = uid }
+
+        // The Mac's volume keys move only the default output; the other playing outputs
+        // follow it, each keeping its own ratio to the master.
         let effective = isMuted ? 0 : volume
         guard effective != mirroredVolume else { return }
         mirroredVolume = effective
         for output in running where output.objectID != defaultDevice {
-            setSystemVolume(effective, of: output.objectID)
+            setSystemVolume(Float32(min(Double(effective) * ratio(output.uid), 1)), of: output.objectID)
         }
         if !running.isEmpty { log("master \(effective)") }
     }
@@ -357,7 +366,7 @@ struct ContentView: View {
                 Slider(value: Binding(get: { Double(model.master) }, set: { model.setMaster(Float32($0)) }), in: 0...1)
                 Text(model.muted ? "muted" : percent(Double(model.master))).monospacedDigit()
             }
-            Text("Follows the Mac's volume keys and sets the same level on every ticked output.")
+            Text("Follows the Mac's volume keys and moves every ticked output with it, keeping their balance.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             Divider()

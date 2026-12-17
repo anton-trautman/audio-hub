@@ -141,20 +141,21 @@ more pushes it out into the room.
 ### Mixer
 
 - **Master** is the Mac's own output volume — the one the volume keys and the
-  menu bar control. Audio Hub watches it and sets the same level on every other
-  ticked output, so the keys (and mute) now move all speakers together. The
-  slider in the window moves the same value.
-- **Volume** (per device) is a fader on top of the master, 0–100 %. Use it to
-  balance speakers against each other: leave the quietest one at 100 % and pull
-  the others down.
+  menu bar control. Audio Hub watches it and moves every other ticked output
+  with it, so the keys (and mute) now move all speakers together. The slider in
+  the window moves the same value.
+- **Volume** (per device) is the level that device actually plays at. Set each
+  speaker where it sounds right; from then on the master moves them all in
+  proportion. This matters when devices have very different scales — a TV that
+  is loud at 7 % next to laptop speakers that need 50 %.
 - **EQ** (per device, under the disclosure arrow) has three bands, ±12 dB each:
   a low shelf at 150 Hz, a mid peak at 1 kHz and a high shelf at 5 kHz.
   **Flat** resets them. Boosting can clip loud material — prefer cutting.
 
-Ticking a device sets its hardware volume to the master level straight away, so
-a speaker that was turned down on its own may get louder at that moment. If you
-change a speaker's volume with its own buttons, it keeps that level until the
-next time the master moves.
+Ticking a device sets its hardware volume from the master and its saved balance
+straight away, so a speaker that was turned down on its own may get louder at
+that moment. If you change a speaker's volume with its own buttons, it keeps
+that level until the next time the master moves.
 
 ## Limitations
 
