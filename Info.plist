@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>local.audio-hub</string>
+    <key>CFBundleName</key>
+    <string>Audio Hub</string>
+    <key>CFBundleExecutable</key>
+    <string>AudioHub</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.1</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>14.2</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Audio Hub listens to test chirps to measure each output's delay.</string>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>Audio Hub captures system audio to replay it on the outputs you select.</string>
+</dict>
+</plist>
