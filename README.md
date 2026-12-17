@@ -141,7 +141,8 @@ next time the master moves.
 | `Sources/Calibration.swift` | chirp, arrival-time analysis, microphone recorder |
 | `Sources/App.swift` | SwiftUI window and app state |
 | `Info.plist` | bundle metadata and permission prompts |
-| `build.sh` | compile, bundle, sign |
+| `AppIcon.png` | app icon, 1024×1024 with transparent corners |
+| `build.sh` | compile, build the icon set, bundle, sign |
 
 ## Troubleshooting
 
