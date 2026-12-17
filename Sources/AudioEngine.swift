@@ -1,12 +1,20 @@
+import AudioToolbox
 import CoreAudio
 import Foundation
 
 struct OutputDevice: Identifiable, Equatable {
+    let objectID: AudioObjectID
     let uid: String
     let name: String
     let streamCount: Int
     let isBluetooth: Bool
     var id: String { uid }
+}
+
+struct DeviceSettings {
+    var delayMs: Int
+    var gain: Float32
+    var eqDB: [Double]
 }
 
 struct EngineError: LocalizedError {
@@ -46,8 +54,13 @@ private func readString(_ object: AudioObjectID, _ selector: AudioObjectProperty
     return (value?.takeRetainedValue() as String?) ?? ""
 }
 
-private func readValue<T>(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector, default fallback: T) -> T {
-    var addr = address(selector)
+private func readValue<T>(
+    _ object: AudioObjectID,
+    _ selector: AudioObjectPropertySelector,
+    _ scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal,
+    default fallback: T
+) -> T {
+    var addr = address(selector, scope)
     var value = fallback
     var size = UInt32(MemoryLayout<T>.size)
     let status = withUnsafeMutableBytes(of: &value) {
@@ -63,6 +76,7 @@ func outputDevices() -> [OutputDevice] {
         guard streams > 0, !uid.hasPrefix(aggregateUIDPrefix) else { return nil }
         let transport = readValue(id, kAudioDevicePropertyTransportType, default: UInt32(0))
         return OutputDevice(
+            objectID: id,
             uid: uid,
             name: readString(id, kAudioObjectPropertyName),
             streamCount: streams,
@@ -72,7 +86,86 @@ func outputDevices() -> [OutputDevice] {
     }
 }
 
-/// Captures all system audio and replays it on several outputs, each with its own delay.
+func defaultOutputDevice() -> AudioObjectID {
+    readValue(
+        AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultOutputDevice,
+        default: AudioObjectID(kAudioObjectUnknown))
+}
+
+/// The volume the Mac's volume keys move, 0...1; nil when the device has no volume control.
+func systemVolume(of device: AudioObjectID) -> Float32? {
+    var addr = address(kAudioHardwareServiceDeviceProperty_VirtualMainVolume, kAudioObjectPropertyScopeOutput)
+    var value: Float32 = 0
+    var size = UInt32(MemoryLayout<Float32>.size)
+    guard AudioObjectGetPropertyData(device, &addr, 0, nil, &size, &value) == noErr else { return nil }
+    return value
+}
+
+func setSystemVolume(_ volume: Float32, of device: AudioObjectID) {
+    var addr = address(kAudioHardwareServiceDeviceProperty_VirtualMainVolume, kAudioObjectPropertyScopeOutput)
+    var value = min(max(volume, 0), 1)
+    AudioObjectSetPropertyData(device, &addr, 0, nil, UInt32(MemoryLayout<Float32>.size), &value)
+}
+
+func outputIsMuted(_ device: AudioObjectID) -> Bool {
+    readValue(device, kAudioDevicePropertyMute, kAudioObjectPropertyScopeOutput, default: UInt32(0)) != 0
+}
+
+/// Three-band tone control: low shelf, mid peak, high shelf.
+enum EQ {
+    static let bandNames = ["Low", "Mid", "High"]
+    static let frequencies = [150.0, 1000.0, 5000.0]
+    static let maxGainDB = 12.0
+    static let flat = [Double](repeating: 0, count: bandNames.count)
+
+    /// Normalised biquad [b0, b1, b2, a1, a2], from the RBJ Audio EQ Cookbook.
+    static func coefficients(band: Int, gainDB: Double, sampleRate: Double) -> [Double] {
+        let a = pow(10, gainDB / 40)
+        let w = 2 * Double.pi * frequencies[band] / sampleRate
+        let cosw = cos(w)
+        let numerator: [Double]
+        let denominator: [Double]
+        if band == 1 {
+            let alpha = sin(w) / (2 * 0.7)
+            numerator = [1 + alpha * a, -2 * cosw, 1 - alpha * a]
+            denominator = [1 + alpha / a, -2 * cosw, 1 - alpha / a]
+        } else {
+            // The low and high shelves are mirror images: only the sign of the cosine terms differs.
+            let sign: Double = band == 0 ? 1 : -1
+            let slope = 2 * a.squareRoot() * sin(w) / 2.0.squareRoot()
+            numerator = [
+                a * ((a + 1) - sign * (a - 1) * cosw + slope),
+                2 * a * sign * ((a - 1) - sign * (a + 1) * cosw),
+                a * ((a + 1) - sign * (a - 1) * cosw - slope),
+            ]
+            denominator = [
+                (a + 1) + sign * (a - 1) * cosw + slope,
+                -2 * sign * ((a - 1) + sign * (a + 1) * cosw),
+                (a + 1) + sign * (a - 1) * cosw - slope,
+            ]
+        }
+        return (numerator + denominator.dropFirst()).map { $0 / denominator[0] }
+    }
+
+    /// A flat band must pass audio untouched; +6 dB shelves must double their end of the spectrum only.
+    static func selfTest() -> Bool {
+        func gain(_ c: [Double], atNyquist: Bool) -> Double {
+            let s: Double = atNyquist ? -1 : 1
+            return (c[0] + s * c[1] + c[2]) / (1 + s * c[3] + c[4])
+        }
+        for band in bandNames.indices {
+            let c = coefficients(band: band, gainDB: 0, sampleRate: 48000)
+            guard abs(c[0] - 1) < 1e-12, abs(c[1] - c[3]) < 1e-12, abs(c[2] - c[4]) < 1e-12 else { return false }
+        }
+        let doubled = pow(10, 6.0 / 20)
+        let low = coefficients(band: 0, gainDB: 6, sampleRate: 48000)
+        let high = coefficients(band: 2, gainDB: 6, sampleRate: 48000)
+        return abs(gain(low, atNyquist: false) - doubled) < 1e-6 && abs(gain(low, atNyquist: true) - 1) < 1e-6
+            && abs(gain(high, atNyquist: true) - doubled) < 1e-6 && abs(gain(high, atNyquist: false) - 1) < 1e-6
+    }
+}
+
+/// Captures all system audio and replays it on several outputs, each with its own delay, gain and EQ.
 final class Engine {
     static let maxDelayMs = 1000
 
@@ -80,6 +173,8 @@ final class Engine {
     // ponytail: fixed table, 32 output streams; allocate per start if anyone has more.
     private static let maxBuffers = 32
     private static let maxChirpFrames = 16384
+    private static let eqSetSize = EQ.bandNames.count * 5
+    private static let eqStateSize = 2 * EQ.bandNames.count * 2
 
     private var tapID = AudioObjectID(kAudioObjectUnknown)
     private var aggregateID = AudioObjectID(kAudioObjectUnknown)
@@ -98,22 +193,38 @@ final class Engine {
     // [phase, startFrame, slotFrames, chirpFrames, slotCount, deviceCount];
     // phase: 0 off, 1 armed, 2 playing chirps, 3 finished.
     private let calibration = UnsafeMutablePointer<Int>.allocate(capacity: 6)
+    // Per device, set from the UI.
+    private let gains = UnsafeMutablePointer<Float32>.allocate(capacity: maxBuffers)
+    // Per device: two coefficient sets (bands x [b0, b1, b2, a1, a2]); eqActiveSet names the live one.
+    private let eqCoefficients = UnsafeMutablePointer<Double>.allocate(capacity: maxBuffers * 2 * eqSetSize)
+    private let eqActiveSet = UnsafeMutablePointer<Int>.allocate(capacity: maxBuffers)
+    // Per output buffer, touched only by the audio thread: the gain last applied, and the
+    // filter memory (z1, z2) of every band of both channels.
+    private let appliedGain = UnsafeMutablePointer<Float32>.allocate(capacity: maxBuffers)
+    private let eqState = UnsafeMutablePointer<Double>.allocate(capacity: maxBuffers * eqStateSize)
 
     init() {
-        chirp.initialize(repeating: 0, count: Self.maxChirpFrames)
-        calibration.initialize(repeating: 0, count: 6)
         ring.initialize(repeating: 0, count: Self.ringFrames * 2)
         delayFrames.initialize(repeating: 0, count: Self.maxBuffers)
         bufferOwner.initialize(repeating: 0, count: Self.maxBuffers)
         bufferCount.initialize(to: 0)
         writeFrame.initialize(to: 0)
         peak.initialize(to: 0)
+        chirp.initialize(repeating: 0, count: Self.maxChirpFrames)
+        calibration.initialize(repeating: 0, count: 6)
+        gains.initialize(repeating: 1, count: Self.maxBuffers)
+        appliedGain.initialize(repeating: 1, count: Self.maxBuffers)
+        eqActiveSet.initialize(repeating: 0, count: Self.maxBuffers)
+        eqState.initialize(repeating: 0, count: Self.maxBuffers * Self.eqStateSize)
+        eqCoefficients.initialize(repeating: 0, count: Self.maxBuffers * 2 * Self.eqSetSize)
+        // b0 = 1 makes every band a pass-through until real coefficients arrive.
+        for band in 0..<(Self.maxBuffers * 2 * EQ.bandNames.count) { eqCoefficients[band * 5] = 1 }
     }
 
-    func start(devices: [OutputDevice], delaysMs: [Int]) throws {
+    func start(devices: [OutputDevice], settings: [DeviceSettings]) throws {
         stop()
         do {
-            try build(devices: devices, delaysMs: delaysMs)
+            try build(devices: devices, settings: settings)
         } catch {
             stop()
             throw error
@@ -142,6 +253,25 @@ final class Engine {
         delayFrames[deviceIndex] = min(frames, Self.ringFrames - 16384)
     }
 
+    func setGain(deviceIndex: Int, gain: Float32) {
+        guard deviceIndex < Self.maxBuffers else { return }
+        gains[deviceIndex] = min(max(gain, 0), 1)
+    }
+
+    func setEQ(deviceIndex: Int, gainsDB: [Double]) {
+        guard deviceIndex < Self.maxBuffers else { return }
+        // ponytail: two-slot swap instead of a lock. Two updates landing inside one audio
+        // callback could tear a set for that block; use a lock-free queue if that is ever heard.
+        let inactive = 1 - eqActiveSet[deviceIndex]
+        let set = eqCoefficients + (deviceIndex * 2 + inactive) * Self.eqSetSize
+        for band in EQ.bandNames.indices {
+            let gainDB = band < gainsDB.count ? gainsDB[band] : 0
+            let values = EQ.coefficients(band: band, gainDB: gainDB, sampleRate: sampleRate)
+            for (index, value) in values.enumerated() { set[band * 5 + index] = value }
+        }
+        eqActiveSet[deviceIndex] = inactive
+    }
+
     func takePeak() -> Float32 {
         let value = peak.pointee
         peak.pointee = 0
@@ -164,7 +294,7 @@ final class Engine {
 
     func endCalibration() { calibration[0] = 0 }
 
-    private func build(devices: [OutputDevice], delaysMs: [Int]) throws {
+    private func build(devices: [OutputDevice], settings: [DeviceSettings]) throws {
         let system = AudioObjectID(kAudioObjectSystemObject)
 
         // A muted global tap would also swallow what this process plays back, so it excludes itself.
@@ -210,14 +340,24 @@ final class Engine {
             .prefix(Self.maxBuffers)
         for (bufferIndex, owner) in owners.enumerated() { bufferOwner[bufferIndex] = owner }
         bufferCount.pointee = owners.count
-        for (index, ms) in delaysMs.enumerated() { setDelay(deviceIndex: index, ms: ms) }
+        for (index, setting) in settings.enumerated() {
+            setDelay(deviceIndex: index, ms: setting.delayMs)
+            setGain(deviceIndex: index, gain: setting.gain)
+            setEQ(deviceIndex: index, gainsDB: setting.eqDB)
+        }
+        for (bufferIndex, owner) in owners.enumerated() { appliedGain[bufferIndex] = gains[owner] }
+        eqState.update(repeating: 0, count: Self.maxBuffers * Self.eqStateSize)
         ring.update(repeating: 0, count: Self.ringFrames * 2)
         writeFrame.pointee = 0
 
         let ring = ring, delayFrames = delayFrames, bufferOwner = bufferOwner
         let bufferCount = bufferCount, writeFrame = writeFrame, peak = peak
         let chirp = chirp, calibration = calibration
+        let gains = gains, appliedGain = appliedGain
+        let eqCoefficients = eqCoefficients, eqActiveSet = eqActiveSet, eqState = eqState
         let mask = Self.ringFrames - 1
+        let bandCount = EQ.bandNames.count
+        let eqSetSize = Self.eqSetSize, eqStateSize = Self.eqStateSize
         status = AudioDeviceCreateIOProcIDWithBlock(&ioProcID, aggregateID, nil) { _, inputData, _, outputData, _ in
             let inputs = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inputData))
             let outputs = UnsafeMutableAudioBufferListPointer(outputData)
@@ -273,12 +413,33 @@ final class Engine {
                     continue
                 }
                 let delay = delayFrames[owner]
+                let targetGain = gains[owner]
+                var gain = appliedGain[bufferIndex]
+                // Ramped across the block so a moved fader does not click.
+                let gainStep = (targetGain - gain) / Float32(max(outputFrames, 1))
+                let coefficients = eqCoefficients + (owner * 2 + eqActiveSet[owner]) * eqSetSize
+                let state = eqState + bufferIndex * eqStateSize
                 for frame in 0..<outputFrames {
                     let slot = ((start + frame - delay) & mask) * 2
+                    gain += gainStep
                     for channel in 0..<channels {
-                        destination[frame * channels + channel] = channel < 2 ? ring[slot + channel] : 0
+                        guard channel < 2 else {
+                            destination[frame * channels + channel] = 0
+                            continue
+                        }
+                        var sample = Double(ring[slot + channel])
+                        for band in 0..<bandCount {
+                            let c = coefficients + band * 5
+                            let z = state + (channel * bandCount + band) * 2
+                            let filtered = c[0] * sample + z[0]
+                            z[0] = c[1] * sample - c[3] * filtered + z[1]
+                            z[1] = c[2] * sample - c[4] * filtered
+                            sample = filtered
+                        }
+                        destination[frame * channels + channel] = Float32(sample) * gain
                     }
                 }
+                appliedGain[bufferIndex] = targetGain
             }
             writeFrame.pointee = start + frames
         }

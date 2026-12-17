@@ -9,6 +9,8 @@ the system audio itself, so nothing has to be configured per player.
 
 - Tick the outputs you want, drag a slider to delay a device.
 - Or press **Calibrate with microphone** and let it measure the delays for you.
+- A small mixer: one master volume that follows the Mac's volume keys, plus a
+  volume fader and a three-band EQ for every device.
 - No drivers, no kernel extensions, no third-party dependencies.
 
 ## Requirements
@@ -90,6 +92,24 @@ the sound seems to come from whichever device reaches you first. Use that as a
 "depth" control: a little less delay pulls the sound towards the Mac, a little
 more pushes it out into the room.
 
+### Mixer
+
+- **Master** is the Mac's own output volume — the one the volume keys and the
+  menu bar control. Audio Hub watches it and sets the same level on every other
+  ticked output, so the keys (and mute) now move all speakers together. The
+  slider in the window moves the same value.
+- **Volume** (per device) is a fader on top of the master, 0–100 %. Use it to
+  balance speakers against each other: leave the quietest one at 100 % and pull
+  the others down.
+- **EQ** (per device, under the disclosure arrow) has three bands, ±12 dB each:
+  a low shelf at 150 Hz, a mid peak at 1 kHz and a high shelf at 5 kHz.
+  **Flat** resets them. Boosting can clip loud material — prefer cutting.
+
+Ticking a device sets its hardware volume to the master level straight away, so
+a speaker that was turned down on its own may get louder at that moment. If you
+change a speaker's volume with its own buttons, it keeps that level until the
+next time the master moves.
+
 ## Limitations
 
 - All system audio goes to all ticked outputs; there is no per-app routing.
@@ -106,14 +126,18 @@ more pushes it out into the room.
 - A private **aggregate device** combines the tap with the ticked outputs and
   keeps their clocks together (drift compensation).
 - One IO callback writes the captured audio into a ring buffer; each output
-  reads it back at its own offset — that offset is the delay.
+  reads it back at its own offset — that offset is the delay. On the way out
+  each output's samples pass through its three EQ biquads and its gain.
+- The master is not processed in software: ten times a second the app reads the
+  default output's volume and mute, and writes the same volume to the other
+  ticked outputs.
 - Calibration replaces playback with chirps (1–6 kHz, 50 ms), records the
   microphone, cross-correlates the recording with the chirp and takes the median
   arrival time per output.
 
 | File | What is in it |
 |---|---|
-| `Sources/AudioEngine.swift` | device list, tap, aggregate device, IO callback, delays |
+| `Sources/AudioEngine.swift` | device list, system volume, EQ maths, tap, aggregate device, IO callback |
 | `Sources/Calibration.swift` | chirp, arrival-time analysis, microphone recorder |
 | `Sources/App.swift` | SwiftUI window and app state |
 | `Info.plist` | bundle metadata and permission prompts |
@@ -135,8 +159,9 @@ more pushes it out into the room.
 
   Adding `--env AUDIO_HUB_CALIBRATE=1` runs a calibration three seconds after
   launch.
-- **Self-check** — the calibration analysis can be tested on a synthetic
-  recording, without touching any audio device; it exits 0 on success:
+- **Self-check** — the calibration analysis (on a synthetic recording) and the
+  EQ formulas can be tested without touching any audio device; it exits 0 on
+  success:
 
   ```sh
   build/AudioHub.app/Contents/MacOS/AudioHub --selftest

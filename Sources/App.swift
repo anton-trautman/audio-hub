@@ -6,12 +6,13 @@ final class HubModel: ObservableObject {
     @Published private(set) var devices: [OutputDevice] = []
     @Published private(set) var selected: Set<String>
     @Published private(set) var delays: [String: Double]
+    /// Fader positions, 0...1.
+    @Published private(set) var volumes: [String: Double]
+    @Published private(set) var eqs: [String: [Double]]
+    @Published private(set) var master: Float32 = 0
+    @Published private(set) var muted = false
     @Published private(set) var level: Float = 0
     @Published private(set) var error: String?
-
-    private let engine = Engine()
-    private let defaults = UserDefaults.standard
-    private let logging = ProcessInfo.processInfo.environment["AUDIO_HUB_LOG"] != nil
     @Published private(set) var running: [OutputDevice] = []
     @Published private(set) var calibrating = false
 
@@ -20,8 +21,13 @@ final class HubModel: ObservableObject {
         case waitingForMic(ticksLeft: Int)
         case playing(micStart: Int)
     }
+
+    private let engine = Engine()
+    private let defaults = UserDefaults.standard
+    private let logging = ProcessInfo.processInfo.environment["AUDIO_HUB_LOG"] != nil
     private var stage = CalibrationStage.idle
     private let mic = MicRecorder()
+    private var mirroredVolume: Float32?
     private var timer: Timer?
     private var ticks = 0
     private var loggedPeak: Float = 0
@@ -29,6 +35,8 @@ final class HubModel: ObservableObject {
     init() {
         selected = Set(defaults.stringArray(forKey: "selected") ?? [])
         delays = defaults.dictionary(forKey: "delays") as? [String: Double] ?? [:]
+        volumes = defaults.dictionary(forKey: "volumes") as? [String: Double] ?? [:]
+        eqs = defaults.dictionary(forKey: "eqs") as? [String: [Double]] ?? [:]
 
         var devicesAddress = address(kAudioHardwarePropertyDevices)
         AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &devicesAddress, .main) {
@@ -39,6 +47,42 @@ final class HubModel: ObservableObject {
         if ProcessInfo.processInfo.environment["AUDIO_HUB_CALIBRATE"] != nil {
             DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in self?.calibrate() }
         }
+    }
+
+    func volume(_ uid: String) -> Double { volumes[uid] ?? 1 }
+    func eq(_ uid: String) -> [Double] { eqs[uid] ?? EQ.flat }
+
+    func setSelected(_ uid: String, _ isOn: Bool) {
+        if isOn { selected.insert(uid) } else { selected.remove(uid) }
+        defaults.set(Array(selected), forKey: "selected")
+        apply()
+    }
+
+    func setDelay(_ uid: String, _ ms: Double) {
+        let ms = min(max(ms, 0), Double(Engine.maxDelayMs))
+        delays[uid] = ms
+        defaults.set(delays, forKey: "delays")
+        if let index = runningIndex(uid) { engine.setDelay(deviceIndex: index, ms: Int(ms)) }
+    }
+
+    func setVolume(_ uid: String, _ position: Double) {
+        volumes[uid] = min(max(position, 0), 1)
+        defaults.set(volumes, forKey: "volumes")
+        if let index = runningIndex(uid) { engine.setGain(deviceIndex: index, gain: gain(uid)) }
+    }
+
+    func setEQ(_ uid: String, band: Int, dB: Double) {
+        var bands = eq(uid)
+        bands[band] = min(max(dB, -EQ.maxGainDB), EQ.maxGainDB)
+        storeEQ(uid, bands)
+    }
+
+    func resetEQ(_ uid: String) { storeEQ(uid, EQ.flat) }
+
+    /// Moves the same volume the Mac's volume keys move.
+    func setMaster(_ value: Float32) {
+        master = value
+        setSystemVolume(value, of: defaultOutputDevice())
     }
 
     func calibrate() {
@@ -58,19 +102,15 @@ final class HubModel: ObservableObject {
         }
     }
 
-    func setSelected(_ uid: String, _ isOn: Bool) {
-        if isOn { selected.insert(uid) } else { selected.remove(uid) }
-        defaults.set(Array(selected), forKey: "selected")
-        apply()
-    }
+    private func runningIndex(_ uid: String) -> Int? { running.firstIndex { $0.uid == uid } }
 
-    func setDelay(_ uid: String, _ ms: Double) {
-        let ms = min(max(ms, 0), Double(Engine.maxDelayMs))
-        delays[uid] = ms
-        defaults.set(delays, forKey: "delays")
-        if let index = running.firstIndex(where: { $0.uid == uid }) {
-            engine.setDelay(deviceIndex: index, ms: Int(ms))
-        }
+    // Squared so the fader feels even to the ear rather than bunching all the change at the bottom.
+    private func gain(_ uid: String) -> Float32 { Float32(pow(volume(uid), 2)) }
+
+    private func storeEQ(_ uid: String, _ bands: [Double]) {
+        eqs[uid] = bands
+        defaults.set(eqs, forKey: "eqs")
+        if let index = runningIndex(uid) { engine.setEQ(deviceIndex: index, gainsDB: bands) }
     }
 
     private func reload() {
@@ -82,15 +122,19 @@ final class HubModel: ObservableObject {
         // A wired device makes a steadier clock master than a Bluetooth one, so it goes first.
         let active = devices.filter { selected.contains($0.uid) }.sorted { !$0.isBluetooth && $1.isBluetooth }
         guard active != running else { return }
-        // Set before starting: creating the aggregate fires the device listener again.
         let interrupted = calibrating
         if interrupted { endCalibration(error: nil) }
+        // Set before starting: creating the aggregate fires the device listener again.
         running = active
+        mirroredVolume = nil
         engine.stop()
         error = interrupted ? "Outputs changed during calibration" : nil
         guard !active.isEmpty else { return log("stopped") }
         do {
-            try engine.start(devices: active, delaysMs: active.map { Int(delays[$0.uid] ?? 0) })
+            let settings = active.map {
+                DeviceSettings(delayMs: Int(delays[$0.uid] ?? 0), gain: gain($0.uid), eqDB: eq($0.uid))
+            }
+            try engine.start(devices: active, settings: settings)
             log("started: \(active.map(\.name))")
         } catch {
             self.error = error.localizedDescription
@@ -106,7 +150,25 @@ final class HubModel: ObservableObject {
             if !running.isEmpty { log("peak \(loggedPeak)") }
             loggedPeak = 0
         }
+        followSystemVolume()
         advanceCalibration()
+    }
+
+    private func followSystemVolume() {
+        let defaultDevice = defaultOutputDevice()
+        guard let volume = systemVolume(of: defaultDevice) else { return }
+        let isMuted = outputIsMuted(defaultDevice)
+        if abs(volume - master) > 0.0005 { master = volume }
+        if isMuted != muted { muted = isMuted }
+
+        // The Mac's volume keys move only the default output; the other playing outputs follow it.
+        let effective = isMuted ? 0 : volume
+        guard effective != mirroredVolume else { return }
+        mirroredVolume = effective
+        for output in running where output.objectID != defaultDevice {
+            setSystemVolume(effective, of: output.objectID)
+        }
+        if !running.isEmpty { log("master \(effective)") }
     }
 
     private func advanceCalibration() {
@@ -160,45 +222,92 @@ final class HubModel: ObservableObject {
     }
 }
 
+private func percent(_ value: Double) -> String { "\(Int((value * 100).rounded())) %" }
+
+struct DeviceStrip: View {
+    @ObservedObject var model: HubModel
+    let device: OutputDevice
+
+    var body: some View {
+        let uid = device.uid
+        VStack(alignment: .leading, spacing: 6) {
+            Toggle(
+                device.name,
+                isOn: Binding(get: { model.selected.contains(uid) }, set: { model.setSelected(uid, $0) })
+            )
+            .toggleStyle(.checkbox)
+            .fontWeight(.semibold)
+
+            Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 6) {
+                GridRow {
+                    Text("Delay")
+                    Slider(
+                        value: Binding(get: { model.delays[uid] ?? 0 }, set: { model.setDelay(uid, $0) }),
+                        in: 0...Double(Engine.maxDelayMs),
+                        step: 1)
+                    HStack(spacing: 4) {
+                        TextField(
+                            "ms",
+                            value: Binding(
+                                get: { Int(model.delays[uid] ?? 0) }, set: { model.setDelay(uid, Double($0)) }),
+                            format: .number
+                        )
+                        .monospacedDigit()
+                        .multilineTextAlignment(.trailing)
+                        .frame(width: 56)
+                        .onKeyPress(keys: [.upArrow, .downArrow]) { press in
+                            let step: Double = press.modifiers.contains(.shift) ? 10 : 1
+                            let current = model.delays[uid] ?? 0
+                            model.setDelay(uid, current + (press.key == .upArrow ? step : -step))
+                            return .handled
+                        }
+                        Text("ms")
+                    }
+                }
+                GridRow {
+                    Text("Volume")
+                    Slider(value: Binding(get: { model.volume(uid) }, set: { model.setVolume(uid, $0) }), in: 0...1)
+                    Text(percent(model.volume(uid))).monospacedDigit()
+                }
+            }
+
+            DisclosureGroup("EQ") {
+                Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 6) {
+                    ForEach(EQ.bandNames.indices, id: \.self) { band in
+                        GridRow {
+                            Text("\(EQ.bandNames[band]) \(Int(EQ.frequencies[band])) Hz")
+                            Slider(
+                                value: Binding(
+                                    get: { model.eq(uid)[band] }, set: { model.setEQ(uid, band: band, dB: $0) }),
+                                in: -EQ.maxGainDB...EQ.maxGainDB,
+                                step: 0.5)
+                            Text(String(format: "%+.1f dB", model.eq(uid)[band])).monospacedDigit()
+                        }
+                    }
+                }
+                Button("Flat") { model.resetEQ(uid) }
+                    .disabled(model.eq(uid) == EQ.flat)
+            }
+        }
+    }
+}
+
 struct ContentView: View {
     @ObservedObject var model: HubModel
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Master").fontWeight(.semibold)
+                Slider(value: Binding(get: { Double(model.master) }, set: { model.setMaster(Float32($0)) }), in: 0...1)
+                Text(model.muted ? "muted" : percent(Double(model.master))).monospacedDigit()
+            }
+            Text("Follows the Mac's volume keys and sets the same level on every ticked output.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Divider()
             ForEach(model.devices) { device in
-                HStack {
-                    Toggle(
-                        device.name,
-                        isOn: Binding(
-                            get: { model.selected.contains(device.uid) },
-                            set: { model.setSelected(device.uid, $0) })
-                    )
-                    .toggleStyle(.checkbox)
-                    .frame(width: 200, alignment: .leading)
-                    Slider(
-                        value: Binding(
-                            get: { model.delays[device.uid] ?? 0 },
-                            set: { model.setDelay(device.uid, $0) }),
-                        in: 0...Double(Engine.maxDelayMs),
-                        step: 1)
-                    TextField(
-                        "ms",
-                        value: Binding(
-                            get: { Int(model.delays[device.uid] ?? 0) },
-                            set: { model.setDelay(device.uid, Double($0)) }),
-                        format: .number
-                    )
-                    .monospacedDigit()
-                    .multilineTextAlignment(.trailing)
-                    .frame(width: 56)
-                    .onKeyPress(keys: [.upArrow, .downArrow]) { press in
-                        let step: Double = press.modifiers.contains(.shift) ? 10 : 1
-                        let current = model.delays[device.uid] ?? 0
-                        model.setDelay(device.uid, current + (press.key == .upArrow ? step : -step))
-                        return .handled
-                    }
-                    Text("ms")
-                }
+                DeviceStrip(model: model, device: device)
             }
             if model.devices.isEmpty { Text("No output devices found") }
             Divider()
@@ -227,7 +336,9 @@ struct AudioHubApp: App {
     @StateObject private var model = HubModel()
 
     init() {
-        if CommandLine.arguments.contains("--selftest") { exit(Calibration.selfTest() ? 0 : 1) }
+        if CommandLine.arguments.contains("--selftest") {
+            exit(Calibration.selfTest() && EQ.selfTest() ? 0 : 1)
+        }
     }
 
     var body: some Scene {
