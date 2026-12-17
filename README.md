@@ -16,16 +16,47 @@ the system audio itself, so nothing has to be configured per player.
 ## Requirements
 
 - macOS 14.2 or later (it relies on Core Audio process taps), Apple Silicon.
-- Swift toolchain. Xcode is not needed — Command Line Tools are enough:
-
-  ```sh
-  xcode-select --install
-  ```
 
 Built and tested on macOS 27.2 with Swift 6.4, MacBook Pro speakers and a JBL
 Charge 4.
 
-## Build
+## Get it
+
+There are two ways. Pick whichever is easier for you.
+
+| | Download the app | Build it yourself |
+|---|---|---|
+| You need | nothing | Apple's Command Line Tools (not Xcode) |
+| Effort | one extra step on first launch | three commands in Terminal |
+| First launch | macOS blocks it until you allow it | opens straight away |
+| Trust | you run a binary someone else built | you run what you compiled from this source |
+
+### Option 1: download the ready-made app
+
+1. Download `AudioHub.zip` from the
+   [latest release](https://github.com/anton-trautman/audio-hub/releases/latest)
+   and unzip it. Move `AudioHub.app` to Applications if you like.
+2. Double-click it. macOS refuses with a warning that it cannot verify the app:
+   it is signed locally, not with a paid Apple developer certificate.
+3. Open **System Settings → Privacy & Security**, scroll down to **Security**,
+   and click **Open Anyway** next to the message about Audio Hub. The button
+   stays there for about an hour after the blocked attempt. Confirm with your
+   password.
+
+From then on it opens like any other app. Apple describes these steps in
+[Open a Mac app from an unknown developer](https://support.apple.com/guide/mac-help/mh40616/mac).
+Only do this for software you trust — if you would rather not, use option 2.
+
+### Option 2: build it yourself
+
+Xcode is not needed. Apple's Command Line Tools are enough; install them once
+(this also gives you `git`):
+
+```sh
+xcode-select --install
+```
+
+Then:
 
 ```sh
 git clone https://github.com/anton-trautman/audio-hub.git
@@ -36,11 +67,12 @@ cd audio-hub
 This compiles `Sources/*.swift` into `build/AudioHub.app` and signs it ad hoc
 (locally, without a developer certificate).
 
-## Run
+An app built on your own Mac is not blocked on first launch.
 
-```sh
-open build/AudioHub.app
-```
+## First run
+
+Start the app: double-click it, or run `open build/AudioHub.app` if you built
+it yourself.
 
 macOS asks for two permissions, each once:
 
