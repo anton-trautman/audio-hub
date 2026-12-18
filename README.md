@@ -9,10 +9,10 @@ the system audio itself, so nothing has to be configured per player.
 
 - Pick the source: the whole system, or one app — so music goes to every
   speaker while notification sounds stay where they were.
-- Tick the outputs you want, drag a slider to delay a device.
-- Or press **Calibrate with microphone** and let it measure the delays for you.
+- Switch on the outputs you want, type a delay for a device.
+- Or press **Calibrate** (top right) and let it measure the delays for you.
 - A small mixer: one master volume that follows the Mac's volume keys, plus a
-  volume fader and a three-band EQ for every device.
+  volume fader and a five-band EQ for every device.
 - No drivers, no kernel extensions, no third-party dependencies.
 
 ## Requirements
@@ -80,7 +80,7 @@ macOS asks for two permissions, each once:
 
 | Permission | When | Why |
 |---|---|---|
-| System audio recording | the first time you tick an output | to capture what the Mac is playing |
+| System audio recording | the first time you switch on an output | to capture what the Mac is playing |
 | Microphone | the first time you calibrate | to hear the test chirps |
 
 The window does not respond until the system-audio prompt is answered. Since the
@@ -89,16 +89,16 @@ app is signed ad hoc, macOS may ask again after you rebuild it.
 ## Use
 
 1. Connect your speakers and start some music.
-2. Tick the outputs that should play. From this moment Audio Hub mutes the
-   normal system output and plays the audio itself on every ticked device.
+2. Switch on the outputs that should play. From this moment Audio Hub mutes the
+   normal system output and plays the audio itself on every active device.
 3. Line the devices up — by ear or with the microphone (below).
 
-Untick all outputs or quit the app to hand audio back to macOS. Your selection
+Switch off all outputs or quit the app to hand audio back to macOS. Your selection
 and delays are remembered per device.
 
 ### Choosing the source
 
-**Source** at the top of the window decides what is sent to the ticked outputs:
+**Source** at the top of the window decides what is sent to the active outputs:
 
 - **Whole system** — everything the Mac plays, notification sounds included.
 - **An app** — only that app. Everything else keeps playing on the normal
@@ -114,8 +114,9 @@ Bluetooth speakers lag behind wired and built-in ones, typically by 100–300 ms
 So you delay the device that plays *early* — usually the built-in speakers —
 until the echo is gone.
 
-- **Slider** — 0 to 1000 ms.
-- **Number field** — type a value and press Enter.
+- **− / +** — ±1 ms; with **Shift** — ±10 ms; hold to repeat.
+- **The number** between them — type a value from 0 to 1000 ms; it applies as
+  you type.
 - **↑ / ↓** in the field — ±1 ms; with **Shift** — ±10 ms.
 - **Tab** — jump to the next device's field.
 
@@ -123,7 +124,7 @@ A metronome or anything with sharp clicks is much easier to align than music.
 
 ### Calibrating with the microphone
 
-Tick at least two outputs and press **Calibrate with microphone**. The music is
+Switch on at least two outputs and press **Calibrate** (top right). The music is
 muted, each output plays three short chirps in turn (about 3 seconds per
 output), and the delays are set from when each chirp reached the Mac's
 microphone. The slowest device gets 0 ms, the others get the difference.
@@ -138,28 +139,36 @@ the sound seems to come from whichever device reaches you first. Use that as a
 "depth" control: a little less delay pulls the sound towards the Mac, a little
 more pushes it out into the room.
 
+### Keyboard
+
+**Tab** walks every control. **Space** switches a speaker on or off and presses
+**Flat** and **Calibrate**. **↑ / ↓** move a fader (the master included), a delay
+or the source. **Shift** makes the step ten times bigger.
+
 ### Mixer
 
 - **Master** is the Mac's own output volume — the one the volume keys and the
-  menu bar control. Audio Hub watches it and moves every other ticked output
-  with it, so the keys (and mute) now move all speakers together. The slider in
-  the window moves the same value.
-- **Volume** (per device) is the level that device actually plays at. Set each
-  speaker where it sounds right; from then on the master moves them all in
-  proportion. This matters when devices have very different scales — a TV that
-  is loud at 7 % next to laptop speakers that need 50 %.
-- **EQ** (per device, under the disclosure arrow) has three bands, ±12 dB each:
-  a low shelf at 150 Hz, a mid peak at 1 kHz and a high shelf at 5 kHz.
+  menu bar control. Audio Hub watches it and moves every other active output
+  with it, so the keys (and mute) now move all speakers together. The fader at
+  the top of the window moves the same value.
+- **Volume** (per device) is that speaker's share of the master: at 100 % it
+  plays at the master's level, at 50 % at half of it. A fader moves only its
+  own speaker, the Mac's default output included; moving the master leaves the
+  faders where they are. This matters when devices have very different scales —
+  a TV that is loud at 7 % next to laptop speakers that need 50 %.
+- **EQ** (per device, on the right of its card) has five bands, ±12 dB each:
+  a low shelf at 150 Hz, peaks at 400 Hz, 1 kHz and 2.5 kHz, and a high shelf
+  at 5 kHz.
   **Flat** resets them. Boosting can clip loud material — prefer cutting.
 
-Ticking a device sets its hardware volume from the master and its saved balance
+Switching a device on sets its hardware volume from the master and its saved balance
 straight away, so a speaker that was turned down on its own may get louder at
 that moment. If you change a speaker's volume with its own buttons, it keeps
 that level until the next time the master moves.
 
 ## Limitations
 
-- One source at a time, and it goes to all ticked outputs; apps cannot be sent
+- One source at a time, and it goes to all active outputs; apps cannot be sent
   to different speakers.
 - With an app as the source, playback drops out for a moment whenever that app
   starts or ends a helper process that plays audio.
@@ -173,14 +182,16 @@ that level until the next time the master moves.
 
 - A Core Audio **process tap** captures all system audio, or only the chosen
   app's processes (helpers included), and mutes its normal playback.
-- A private **aggregate device** combines the tap with the ticked outputs and
+- A private **aggregate device** combines the tap with the active outputs and
   keeps their clocks together (drift compensation).
 - One IO callback writes the captured audio into a ring buffer; each output
   reads it back at its own offset — that offset is the delay. On the way out
-  each output's samples pass through its three EQ biquads and its gain.
+  each output's samples pass through its five EQ biquads and its gain.
 - The master is not processed in software: ten times a second the app reads the
-  default output's volume and mute, and writes the same volume to the other
-  ticked outputs.
+  default output's volume and mute, and sets every other active output to that
+  volume times its own share. The default output's volume is the master itself,
+  so its share is applied to the samples Audio Hub sends it — sound that does
+  not pass through Audio Hub plays there at the full master.
 - Calibration replaces playback with chirps (1–6 kHz, 50 ms), records the
   microphone, cross-correlates the recording with the chirp and takes the median
   arrival time per output.
@@ -196,7 +207,7 @@ that level until the next time the master moves.
 
 ## Troubleshooting
 
-- **The Signal bar stays empty while music plays** — system audio recording was
+- **The spectrum stays empty while music plays** — system audio recording was
   denied. Allow Audio Hub under System Settings → Privacy & Security → Screen &
   System Audio Recording, then restart the app.
 - **"Could not hear …" during calibration** — raise that speaker's volume, move

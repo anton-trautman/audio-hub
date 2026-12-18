@@ -1,3 +1,4 @@
+import Accelerate
 import AppKit
 import AudioToolbox
 import CoreAudio
@@ -141,10 +142,10 @@ func outputIsMuted(_ device: AudioObjectID) -> Bool {
     readValue(device, kAudioDevicePropertyMute, kAudioObjectPropertyScopeOutput, default: UInt32(0)) != 0
 }
 
-/// Three-band tone control: low shelf, mid peak, high shelf.
+/// Five-band tone control: a low shelf, three peaks and a high shelf.
 enum EQ {
-    static let bandNames = ["Low", "Mid", "High"]
-    static let frequencies = [150.0, 1000.0, 5000.0]
+    static let bandNames = ["150", "400", "1k", "2.5k", "5k"]
+    static let frequencies = [150.0, 400.0, 1000.0, 2500.0, 5000.0]
     static let maxGainDB = 12.0
     static let flat = [Double](repeating: 0, count: bandNames.count)
 
@@ -155,7 +156,7 @@ enum EQ {
         let cosw = cos(w)
         let numerator: [Double]
         let denominator: [Double]
-        if band == 1 {
+        if band > 0, band < bandNames.count - 1 {
             let alpha = sin(w) / (2 * 0.7)
             numerator = [1 + alpha * a, -2 * cosw, 1 - alpha * a]
             denominator = [1 + alpha / a, -2 * cosw, 1 - alpha / a]
@@ -189,7 +190,7 @@ enum EQ {
         }
         let doubled = pow(10, 6.0 / 20)
         let low = coefficients(band: 0, gainDB: 6, sampleRate: 48000)
-        let high = coefficients(band: 2, gainDB: 6, sampleRate: 48000)
+        let high = coefficients(band: bandNames.count - 1, gainDB: 6, sampleRate: 48000)
         return abs(gain(low, atNyquist: false) - doubled) < 1e-6 && abs(gain(low, atNyquist: true) - 1) < 1e-6
             && abs(gain(high, atNyquist: true) - doubled) < 1e-6 && abs(gain(high, atNyquist: false) - 1) < 1e-6
     }
@@ -301,6 +302,43 @@ final class Engine {
             for (index, value) in values.enumerated() { set[band * 5 + index] = value }
         }
         eqActiveSet[deviceIndex] = inactive
+    }
+
+    private static let spectrumFrames = 4096
+    private let spectrumSetup = vDSP_DFT_zop_CreateSetup(nil, vDSP_Length(spectrumFrames), .FORWARD)
+    private let spectrumWindow = vDSP.window(
+        ofType: Float.self, usingSequence: .hanningDenormalized, count: spectrumFrames, isHalfWindow: false)
+
+    /// Levels 0...1 of the captured audio in `bandCount` log-spaced bands, for the analyser.
+    func spectrum(bandCount: Int) -> [Float] {
+        let count = Self.spectrumFrames
+        guard let spectrumSetup, aggregateID != kAudioObjectUnknown else { return [] }
+        let mask = Self.ringFrames - 1
+        // Read without a lock: a block torn by the audio thread costs one odd frame of animation.
+        let end = writeFrame.pointee
+        var real = [Float](repeating: 0, count: count)
+        for index in 0..<count {
+            let slot = ((end - count + index) & mask) * 2
+            real[index] = (ring[slot] + ring[slot + 1]) * 0.5 * spectrumWindow[index]
+        }
+        let imaginary = [Float](repeating: 0, count: count)
+        var outReal = [Float](repeating: 0, count: count)
+        var outImaginary = [Float](repeating: 0, count: count)
+        vDSP_DFT_Execute(spectrumSetup, real, imaginary, &outReal, &outImaginary)
+
+        let lowest = 50.0
+        let highest = min(16000.0, sampleRate / 2)
+        return (0..<bandCount).map { band in
+            let from = lowest * pow(highest / lowest, Double(band) / Double(bandCount))
+            let to = lowest * pow(highest / lowest, Double(band + 1) / Double(bandCount))
+            let first = Int(from * Double(count) / sampleRate)
+            let last = min(max(first, Int(to * Double(count) / sampleRate) - 1), count / 2 - 1)
+            var peak: Float = 0
+            for bin in first...last { peak = max(peak, hypot(outReal[bin], outImaginary[bin])) }
+            // After the window's gain a full-scale sine reads 0 dB; the bars span the 60 dB below it.
+            let decibels = 20 * log10(max(peak * 4 / Float(count), 1e-6))
+            return min(max((decibels + 60) / 60, 0), 1)
+        }
     }
 
     func takePeak() -> Float32 {
