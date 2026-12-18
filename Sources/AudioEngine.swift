@@ -27,6 +27,8 @@ struct EngineError: LocalizedError {
 }
 
 private let aggregateUIDPrefix = "audio-hub-"
+// AVAudioEngine builds this aggregate while the microphone records for calibration; it is not a speaker.
+private let micAggregateUIDPrefix = "CADefaultDeviceAggregate"
 
 func address(
     _ selector: AudioObjectPropertySelector,
@@ -75,7 +77,7 @@ func outputDevices() -> [OutputDevice] {
     readIDs(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDevices).compactMap { id in
         let streams = readIDs(id, kAudioDevicePropertyStreams, kAudioObjectPropertyScopeOutput).count
         let uid = readString(id, kAudioDevicePropertyDeviceUID)
-        guard streams > 0, !uid.hasPrefix(aggregateUIDPrefix) else { return nil }
+        guard streams > 0, !uid.hasPrefix(aggregateUIDPrefix), !uid.hasPrefix(micAggregateUIDPrefix) else { return nil }
         let transport = readValue(id, kAudioDevicePropertyTransportType, default: UInt32(0))
         return OutputDevice(
             objectID: id,

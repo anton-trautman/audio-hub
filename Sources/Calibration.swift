@@ -102,7 +102,8 @@ enum Calibration {
 }
 
 final class MicRecorder {
-    private let engine = AVAudioEngine()
+    // Lives only while recording: a kept engine leaves its aggregate device in the system.
+    private var engine: AVAudioEngine?
     private let lock = NSLock()
     private var samples: [Float] = []
     private var isRunning = false
@@ -115,6 +116,7 @@ final class MicRecorder {
     }
 
     func start() throws {
+        let engine = AVAudioEngine()
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else {
@@ -130,15 +132,17 @@ final class MicRecorder {
             self.samples.append(contentsOf: chunk)
             self.lock.unlock()
         }
-        isRunning = true
         try engine.start()
+        self.engine = engine
+        isRunning = true
     }
 
     func stop() -> [Float] {
         guard isRunning else { return [] }
         isRunning = false
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
+        engine?.inputNode.removeTap(onBus: 0)
+        engine?.stop()
+        engine = nil
         lock.lock()
         defer { lock.unlock() }
         return samples
